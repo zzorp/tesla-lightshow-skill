@@ -6,6 +6,10 @@ Inputs
 ------
     --analysis  JSON file from analyze_audio.py
     --model     one of: model_3, model_s, model_y, cybertruck
+    --mode      dynamic (default) — closure dances spread across the track with
+                intensity scaled to local energy, peaking at the climax.
+                peak — closures fire only at the detected climax (original
+                behaviour).
     --out       output .fseq path
 
 Design goals
@@ -142,9 +146,10 @@ def hsv_to_rgb(h: float, s: float = 1.0, v: float = 1.0):
 class Composer:
     STEP_MS = 20
 
-    def __init__(self, analysis, model: str):
+    def __init__(self, analysis, model: str, mode: str = "dynamic"):
         self.a = analysis
         self.model = model
+        self.mode = mode
         self.n = analysis["n_frames"]
         self.tempo = analysis.get("tempo_bpm", 120.0)
         self.beats = analysis.get("beat_frames", [])
@@ -477,7 +482,10 @@ class Composer:
         self._beat_layer()
         self._onset_layer()
         self._outro_burst_layer()
-        self._climax_choreography()
+        if self.mode == "peak":
+            self._climax_choreography()
+        else:
+            self._dynamic_closure_choreography()
         self._drop_layer()
         self._interior_layer()
         # LAST: zero out everything before music_start and after music_end so
@@ -1029,6 +1037,236 @@ class Composer:
         self.closure(CH["LIFTGATE"], close_gate, "close", hold_ms=300,
                      budget_key="liftgate", limit=5)
 
+    def _dynamic_closure_choreography(self):
+        """DYNAMIC mode: closure dances happen throughout the track, with
+        intensity scaled to local energy. The peak still gets the full reveal —
+        it's the loudest point on a continuous scale, not an isolated event.
+
+        Strategy per closure family (all within the per-show actuation limits):
+
+        * Liftgate (≤6 actuations) — open early once, fire dance bursts at up
+          to 4 high-energy moments (climax included), close before outro.
+          The gate stays physically up across the whole build+climax so we can
+          dance against the same Open without paying for re-opens.
+        * Mirrors (≤20 per side) — clustered flap bursts at the climax and at
+          up to two other chorus moments. Cluster sizes scale with each
+          moment's energy. Mirrors are the most spendable budget but flaps
+          still read best as wiper-style clusters than isolated single flaps.
+        * Charge port (≤3) — open just before the first high-energy moment
+          and dance through to past the climax. Single Open + sustained Dance
+          + (implicit) end-of-show idle = 2 actuations within budget.
+        * Door handles (Model S, ≤20) — pop on up to two pre-climax choruses
+          plus the climax (3 pops × 8 actuations = 24 — capped to 2 chorus
+          pops + climax = 16, fits the 18 limit used by `peak` mode).
+        * Falcon/front doors (Model X) — climax only. They take 25 s to open,
+          so opening earlier and trying to choreograph multiple reveals
+          doesn't work musically and the 6-actuation budget is the tightest
+          on the car.
+        * Full-front blast + Cybertruck light-bar sweep — climax only,
+          identical to peak-mode.
+        """
+        import numpy as np
+        d = self.climax_peak
+        n = self.n
+
+        # Smoothed energy curve (1.5 s window) — drives moment-picking and
+        # per-moment cluster size. Smoothing removes single-frame onset spikes
+        # so a quiet verse with one stab doesn't get treated as "intense".
+        rms = np.array(self.rms, dtype=float)
+        win = max(1, ms_to_frames(1500, self.STEP_MS))
+        kernel = np.ones(win) / win
+        e = np.convolve(rms, kernel, mode="same")
+
+        choruses = [s for s in (self.segments or []) if s["label"] == "chorus"]
+        search_start = self.intro_end
+        search_end = self.climax_end
+
+        # ----- Pick high-energy moments separated by ≥ 8 s. Always include
+        # the climax peak; prefer chorus starts (a few seconds in so the gate
+        # dance lands on the body of the chorus, not its first beat); top up
+        # from raw energy peaks if we still don't have enough.
+        min_gap = ms_to_frames(8000, self.STEP_MS)
+        moments = [d]
+        for s in choruses:
+            if s["start"] < search_start or s["end"] > search_end:
+                continue
+            cs = s["start"] + ms_to_frames(2000, self.STEP_MS)
+            if all(abs(cs - m) >= min_gap for m in moments):
+                moments.append(cs)
+            if len(moments) >= 4:
+                break
+        if len(moments) < 3 and search_end > search_start:
+            e_slice = e[search_start:search_end].copy()
+            attempts = 0
+            while len(moments) < 3 and attempts < 8:
+                idx = int(np.argmax(e_slice)) + search_start
+                if all(abs(idx - m) >= min_gap for m in moments):
+                    moments.append(idx)
+                lo = max(0, idx - search_start - min_gap)
+                hi = min(len(e_slice), idx - search_start + min_gap)
+                e_slice[lo:hi] = 0.0
+                attempts += 1
+        moments.sort()
+
+        # ----- Liftgate: open early, dance bursts at moments, close late.
+        first_moment = moments[0]
+        lift_open = max(0, first_moment - ms_to_frames(14_500, self.STEP_MS))
+        if lift_open < self.intro_end - ms_to_frames(5000, self.STEP_MS):
+            # don't open ridiculously early in the intro
+            lift_open = max(0, self.intro_end)
+        self.closure(CH["LIFTGATE"], lift_open, "open", hold_ms=300,
+                     budget_key="liftgate", limit=5)
+
+        burst_len = ms_to_frames(1200, self.STEP_MS)
+        gate_ready = lift_open + ms_to_frames(14_500, self.STEP_MS)
+        last_dance_end = gate_ready
+        for m in moments:
+            # Reserve 1 actuation for the close.
+            if self.closure_used.get("liftgate", 0) >= 4:
+                break
+            if m < gate_ready:
+                continue
+            end = m + burst_len
+            if end >= n:
+                continue
+            self.w.set_range(m, end, CH["LIFTGATE"], CLOSURE["dance"])
+            self.closure_used["liftgate"] = self.closure_used.get("liftgate", 0) + 1
+            self.w.set_range(end, end + ms_to_frames(200, self.STEP_MS),
+                             CH["LIFTGATE"], CLOSURE["idle"])
+            last_dance_end = end
+        # Close must come AFTER the last dance burst, otherwise the gate
+        # would already be closing when a peak-aligned dance fires.
+        close_gate = max(
+            last_dance_end + ms_to_frames(800, self.STEP_MS),
+            self.climax_end - ms_to_frames(4000, self.STEP_MS),
+        )
+        close_gate = min(n - 1, close_gate)
+        self.closure(CH["LIFTGATE"], close_gate, "close", hold_ms=300,
+                     budget_key="liftgate", limit=5)
+
+        # ----- Mirrors: clusters of flaps at each moment, cluster size scales
+        # with that moment's local energy. Same per-mirror budget bookkeeping
+        # as _climax_choreography (each mirror tracked separately so they
+        # don't end mismatched).
+        flap_period = ms_to_frames(2000, self.STEP_MS)
+        r_offset = ms_to_frames(100, self.STEP_MS)
+        left_moves: list[tuple[int, str]] = []
+        right_moves: list[tuple[int, str]] = []
+        for m in moments:
+            if m < 0 or m >= n:
+                continue
+            local_e = float(e[min(len(e) - 1, m)])
+            # peak gets 5 flaps; lesser moments get 2–3 flaps scaled by energy.
+            if m == d:
+                cluster = 5
+                start = m - ms_to_frames(5000, self.STEP_MS)
+            else:
+                cluster = 2 + int(round(local_e * 2))  # 2..4
+                cluster = max(2, min(3, cluster))
+                start = m - ms_to_frames(1000, self.STEP_MS)
+            if start < 0:
+                start = 0
+            for i in range(cluster):
+                t = start + i * flap_period
+                if t + flap_period >= n:
+                    break
+                left_moves.append((t, "open"))
+                right_moves.append((t + r_offset, "open"))
+                left_moves.append((t + flap_period // 2, "close"))
+                right_moves.append((t + flap_period // 2 + r_offset, "close"))
+
+        def emit_mirror(moves, channel, budget_key):
+            trimmed = []
+            for move in moves:
+                if self.closure_used.get(budget_key, 0) >= 19:
+                    break
+                trimmed.append(move)
+                self.closure_used[budget_key] = self.closure_used.get(budget_key, 0) + 1
+            while trimmed and trimmed[-1][1] != "close":
+                trimmed.pop()
+                self.closure_used[budget_key] -= 1
+            for frame, action in trimmed:
+                self.closure(channel, frame, action, hold_ms=200)
+
+        emit_mirror(left_moves, CH["L_MIRROR"], "mirrors_left")
+        emit_mirror(right_moves, CH["R_MIRROR"], "mirrors_right")
+
+        # ----- Charge port: open before the first moment, dance through climax.
+        cp_open = max(0, first_moment - ms_to_frames(2500, self.STEP_MS))
+        self.closure(CH["CHARGE_PORT"], cp_open, "open", hold_ms=300,
+                     budget_key="charge_port", limit=2)
+        cp_dance_start = min(n, cp_open + ms_to_frames(2500, self.STEP_MS))
+        cp_dance_end = min(n, d + ms_to_frames(10_000, self.STEP_MS))
+        if cp_dance_end > cp_dance_start:
+            self.w.set_range(cp_dance_start, cp_dance_end,
+                             CH["CHARGE_PORT"], CLOSURE["dance"])
+
+        # ----- Model S: pop door handles at up to two pre-climax choruses
+        # plus the climax itself. 8 actuations per pop; 2 + climax = 24 → cap
+        # at 2 pops total (16 actuations) inside the 18-actuation limit shared
+        # with peak-mode.
+        if self.model == "model_s":
+            chorus_starts = sorted(
+                s["start"] for s in choruses
+                if s["start"] < d - ms_to_frames(8000, self.STEP_MS)
+            )
+            # one pre-climax pop + climax pop (well within 18-actuation budget)
+            pop_moments = chorus_starts[:1] + [d]
+            for pm in pop_moments:
+                for c in (CH["L_FRONT_HANDLE"], CH["R_FRONT_HANDLE"],
+                          CH["L_REAR_HANDLE"], CH["R_REAR_HANDLE"]):
+                    self.closure(c, pm - ms_to_frames(1200, self.STEP_MS),
+                                 "open", hold_ms=200,
+                                 budget_key="door_handles", limit=18)
+                    self.closure(c, pm + ms_to_frames(1500, self.STEP_MS),
+                                 "close", hold_ms=200,
+                                 budget_key="door_handles", limit=18)
+
+        # ----- Model X: falcon + front-door reveal at the peak only.
+        if self.model == "model_x":
+            fd_open = d - ms_to_frames(25_000, self.STEP_MS)
+            if fd_open < 0:
+                fd_open = 0
+            self.closure(CH["L_FALCON"], fd_open, "open",
+                         hold_ms=200, budget_key="falcon_doors", limit=5)
+            self.closure(CH["R_FALCON"], fd_open + ms_to_frames(200, self.STEP_MS),
+                         "open", hold_ms=200, budget_key="falcon_doors", limit=5)
+            self.closure(CH["L_FRONT_DOOR"], fd_open, "open",
+                         hold_ms=200, budget_key="front_doors", limit=5)
+            self.closure(CH["R_FRONT_DOOR"], fd_open + ms_to_frames(200, self.STEP_MS),
+                         "open", hold_ms=200, budget_key="front_doors", limit=5)
+            falcon_dance_end = min(n, d + ms_to_frames(6000, self.STEP_MS))
+            self.w.set_range(d, falcon_dance_end, CH["L_FALCON"], CLOSURE["dance"])
+            self.w.set_range(d, falcon_dance_end, CH["R_FALCON"], CLOSURE["dance"])
+            close_doors = min(n - 1, d + ms_to_frames(7_000, self.STEP_MS))
+            self.closure(CH["L_FRONT_DOOR"], close_doors, "close",
+                         hold_ms=200, budget_key="front_doors", limit=5)
+            self.closure(CH["R_FRONT_DOOR"], close_doors + ms_to_frames(200, self.STEP_MS),
+                         "close", hold_ms=200, budget_key="front_doors", limit=5)
+            close_falcon = min(n - 1, falcon_dance_end + ms_to_frames(500, self.STEP_MS))
+            self.closure(CH["L_FALCON"], close_falcon, "close",
+                         hold_ms=200, budget_key="falcon_doors", limit=5)
+            self.closure(CH["R_FALCON"], close_falcon + ms_to_frames(200, self.STEP_MS),
+                         "close", hold_ms=200, budget_key="falcon_doors", limit=5)
+
+        # ----- Full-front blast at the climax peak.
+        blast_end = d + ms_to_frames(400, self.STEP_MS)
+        for f in range(d, min(n, blast_end)):
+            for c in [CH["L_OUTER_BEAM"], CH["R_OUTER_BEAM"],
+                      CH["L_INNER_BEAM"], CH["R_INNER_BEAM"],
+                      CH["L_SIGNATURE"], CH["R_SIGNATURE"],
+                      CH["L_CH4"], CH["R_CH4"], CH["L_CH5"], CH["R_CH5"],
+                      CH["L_CH6"], CH["R_CH6"],
+                      CH["L_FRONT_TURN"], CH["R_FRONT_TURN"],
+                      CH["L_FRONT_FOG"], CH["R_FRONT_FOG"],
+                      CH["BRAKE"], CH["L_TAIL"], CH["R_TAIL"], CH["REVERSE"]]:
+                self.w.set(f, c, 255)
+
+        if self.model == "cybertruck":
+            self.cybertruck_lightbar_sweep(
+                d, d + ms_to_frames(6000, self.STEP_MS), style="curtain"
+            )
+
     def _drop_layer(self):
         """Decorate additional audio-detected drops (if any) — but only as
         secondary moments, not a second climax. Keeps closures off these
@@ -1400,14 +1638,24 @@ def main():
         ],
     )
     p.add_argument("--out", required=True)
+    p.add_argument(
+        "--mode",
+        default="dynamic",
+        choices=["dynamic", "peak"],
+        help=(
+            "dynamic (default): closure dances spread across the track with "
+            "intensity scaled to local energy, peaking at the climax. "
+            "peak: closures fire only at the detected climax."
+        ),
+    )
     args = p.parse_args()
 
     analysis = json.loads(Path(args.analysis).read_text())
-    c = Composer(analysis, args.model)
+    c = Composer(analysis, args.model, mode=args.mode)
     c.compose()
     c.w.save(args.out)
     dur = c.n * c.STEP_MS / 1000.0
-    print(f"Wrote {args.out}: {c.channels} ch, {c.n} frames, {dur:.1f}s")
+    print(f"Wrote {args.out}: {c.channels} ch, {c.n} frames, {dur:.1f}s, mode={args.mode}")
 
 
 if __name__ == "__main__":

@@ -108,10 +108,19 @@ All three libraries are permissive / OSI-approved licences
 
 ```bash
 python3 skill/scripts/compose_show.py --analysis /tmp/<basename>.json \
-  --model {model_3|model_3_highland|model_s|model_x|model_y|cybertruck} --out <basename>.fseq
+  --model {model_3|model_3_highland|model_s|model_x|model_y|cybertruck} \
+  --mode {dynamic|peak} \
+  --out <basename>.fseq
 ```
 
 Normalize the model argument to one of: `model_3`, `model_3_highland`, `model_s`, `model_x`, `model_y`, `cybertruck`.
+
+`--mode` selects how closure choreography (liftgate / mirrors / charge port / door handles / falcon doors) is distributed across the track:
+
+- **`dynamic` (default)** — closure dances happen throughout the track with intensity scaled to local energy: mirror flap clusters at every chorus, charge-port dance from the first chorus through the climax tail, liftgate dance bursts at up to four high-energy moments (climax included), Model S door-handle pops on a mid-track chorus AND the climax. Falcon / front doors (Model X) remain climax-only — they take 25 s to open and the 6-actuation budget is too tight to choreograph multiple reveals. The climax still gets the full reveal; it's just the loudest point on a continuous scale instead of an isolated event.
+- **`peak`** — closures fire only at the detected climax. Trunk/mirror/door reveal in one big moment, everything else quiet. Useful when the song has one obvious drop and you want a single dramatic pay-off.
+
+When in doubt, pick `dynamic`. Use `peak` for tracks with a single, distinct drop where you want the closure choreography to read as a punctuation mark.
 
 The composer binds audio features to model-appropriate channels (see `references/model_capabilities.md` and `references/channel_map.md`). It respects closure actuation limits and pre-opens liftgates/charge ports in time for dances at drops.
 
@@ -175,7 +184,7 @@ Full tables are in `references/channel_map.md` and `references/model_capabilitie
 - **Hi-hats / high-band onsets** → Side markers + side repeaters. **Stereo-aware**: `pan_high < -0.15` → left side only; `> +0.15` → right side only; near-center → both. Both-side in climax also lights license + aux park.
 - **Stereo opening moments** — jumps in `side_energy` or `stereo_width` above a 3 s baseline → brief fog + aux park wash (mimics a reverb tail or strings spreading out).
 - **Sustained loudness (RMS)** → Interior RGB wash (CT only in 200-ch), Cybertruck light bar brightness envelope.
-- **Climax peak** (guaranteed — loudest sustained 2 s in 55–85% of track, independent of drop detection) → Liftgate opens 14 s before, mirror 3-flap, charge port Dance (rainbow), full-front blast, model-specific reveal (S door handles / X falcon + front doors).
+- **Climax peak** (guaranteed — loudest sustained 2 s in 55–85% of track, independent of drop detection) → Liftgate opens 14 s before, mirror flap cluster, charge port Dance (rainbow), full-front blast, model-specific reveal (S door handles / X falcon + front doors). In `dynamic` mode, additional smaller mirror clusters / liftgate dance bursts / door-handle pops also fire at every detected chorus across the track, with cluster size scaled to that chorus's local energy. In `peak` mode the climax is the only closure moment.
 - **Audio-detected drops outside climax** → Mini front-light blast, no closures (stays subordinate to the climax).
 - **Brightness / spectral centroid** → Hue mapping for interior RGB (warm when dark, cool when bright).
 - **Yellow blinker layer** — front turn signals alternate L↔R on 2× beat subdivisions in build, 4× in climax (the signature "yellow blinker" pattern).
